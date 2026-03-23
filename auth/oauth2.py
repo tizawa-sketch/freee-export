@@ -1,4 +1,7 @@
-"""freee OAuth2認証モジュール"""
+"""freee OAuth2認証モジュール
+
+OOB (urn:ietf:wg:oauth:2.0:oob) とローカルサーバー両対応。
+"""
 
 import json
 import os
@@ -17,21 +20,25 @@ load_dotenv()
 TOKEN_FILE = Path(".token.json")
 AUTHORIZE_URL = "https://accounts.secure.freee.co.jp/public_api/authorize"
 TOKEN_URL = "https://accounts.secure.freee.co.jp/public_api/token"
+OOB_URI = "urn:ietf:wg:oauth:2.0:oob"
 
 
 class FreeeAuth:
     def __init__(self):
         self.client_id = os.environ.get("FREEE_CLIENT_ID")
         self.client_secret = os.environ.get("FREEE_CLIENT_SECRET")
-        self.redirect_uri = os.environ.get(
-            "FREEE_REDIRECT_URI", "http://localhost:8080/callback"
-        )
+        self.redirect_uri = os.environ.get("FREEE_REDIRECT_URI", OOB_URI)
+
         if not self.client_id or not self.client_secret:
             raise ValueError(
                 "\n.env ファイルに FREEE_CLIENT_ID と FREEE_CLIENT_SECRET を設定してください。\n"
                 ".env.example を参考に .env ファイルを作成してください。\n"
                 "freee開発者コンソール: https://app.secure.freee.co.jp/developers\n"
             )
+
+    @property
+    def _is_oob(self) -> bool:
+        return self.redirect_uri == OOB_URI
 
     def get_token(self) -> dict:
         token = self._load_token()
@@ -77,8 +84,50 @@ class FreeeAuth:
         return new_token
 
     def _authorize(self) -> dict:
+        if self._is_oob:
+            code = self._authorize_oob()
+        else:
+            code = self._authorize_localhost()
+
+        resp = requests.post(
+            TOKEN_URL,
+            data={
+                "grant_type": "authorization_code",
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "code": code,
+                "redirect_uri": self.redirect_uri,
+            },
+        )
+        resp.raise_for_status()
+        token = self._add_expiry(resp.json())
+        self.save_token(token)
+        print("認証完了。トークンを保存しました。\n")
+        return token
+
+    def _authorize_oob(self) -> str:
+        """OOBフロー: ブラウザでコードを表示 → ユーザーがコピペ"""
+        params = {
+            "response_type": "code",
+            "client_id": self.client_id,
+            "redirect_uri": self.redirect_uri,
+            "scope": "read",
+            "prompt": "select_company",
+        }
+        url = f"{AUTHORIZE_URL}?{urlencode(params)}"
+        print(f"\nブラウザが開きます。freeeにログインして認証を許可してください。")
+        print(f"URL: {url}\n")
+        webbrowser.open(url)
+
+        print("ブラウザに表示された「認証コード」を貼り付けてください。")
+        code = input("認証コード: ").strip()
+        if not code:
+            raise RuntimeError("認証コードが入力されませんでした。")
+        return code
+
+    def _authorize_localhost(self) -> str:
+        """ローカルサーバーフロー: コールバックURLで自動取得"""
         auth_result: dict = {"code": None, "error": None}
-        server_ready = threading.Event()
         request_done = threading.Event()
 
         class CallbackHandler(BaseHTTPRequestHandler):
@@ -91,7 +140,7 @@ class FreeeAuth:
                 params = parse_qs(parsed.query)
                 if "code" in params:
                     auth_result["code"] = params["code"][0]
-                    msg = "認証が完了しました。このウィンドウを閉じてスクリプトに戻ってください。"
+                    msg = "認証が完了しました。このウィンドウを閉じてください。"
                 else:
                     auth_result["error"] = params.get("error", ["不明なエラー"])[0]
                     msg = f"認証エラー: {auth_result['error']}"
@@ -108,6 +157,7 @@ class FreeeAuth:
 
         port = int(self.redirect_uri.rstrip("/").rsplit(":", 1)[-1].split("/")[0])
         server = HTTPServer(("localhost", port), CallbackHandler)
+        server_ready = threading.Event()
 
         def serve():
             server_ready.set()
@@ -135,21 +185,7 @@ class FreeeAuth:
         if not auth_result["code"]:
             raise RuntimeError("認証コードを取得できませんでした。")
 
-        resp = requests.post(
-            TOKEN_URL,
-            data={
-                "grant_type": "authorization_code",
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "code": auth_result["code"],
-                "redirect_uri": self.redirect_uri,
-            },
-        )
-        resp.raise_for_status()
-        token = self._add_expiry(resp.json())
-        self.save_token(token)
-        print("認証完了。トークンを保存しました。\n")
-        return token
+        return auth_result["code"]
 
     def _add_expiry(self, token: dict) -> dict:
         token["expires_at"] = time.time() + token.get("expires_in", 3600)
