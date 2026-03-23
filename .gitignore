@@ -1,5 +1,7 @@
 .env
 .token.json
+client_secret.json
+gsc_token.json
 output/
 __pycache__/
 *.pyc
